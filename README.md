@@ -158,7 +158,7 @@ R · tidymodels (recipes, rsample, parsnip, tune, workflows, yardstick) · tidyv
 
 ## Author
 
-Ethan Roth, UC Santa Barbara (B.S. Statistics & Data Science, also studying Electrical Engineering).
+Ethan Roth, UC Santa Barbara, pursuing B.S. degrees in Statistics & Data Science and Electrical Engineering.
 Originally built as the final project for PSTAT 131 (Statistical Machine Learning) at UCSB.
 
 ## References
