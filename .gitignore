@@ -1,0 +1,15 @@
+# R session files
+.RData
+.Rhistory
+.Rproj.user/
+.Ruserdata
+
+# Raw source data (hundreds of MB; see README to download)
+data/raw/*
+!data/raw/README.md
+
+# Knitting by-products
+*.log
+*.aux
+*.tex
+final_project_files/

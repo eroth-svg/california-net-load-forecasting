@@ -1,0 +1,882 @@
+---
+title: "Predicting California's Hourly Net Load"
+subtitle: "PSTAT 131 Final Project"
+author: "Ethan Roth"
+date: "Fall 2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+    highlight: tango
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+  - \usepackage{booktabs}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 7, fig.height = 4,
+                      fig.pos = "H")
+options(knitr.kable.NA = "")
+```
+
+\newpage
+
+# Introduction
+
+## Note to the Reader
+
+Hello, my name is Ethan Roth. I am currently a second-year student at the University of California Santa Barbara. I am majoring in Statistics and Data Science with a double major in Electrical Engineering, and I focus on optimization, which overlaps strongly with both majors. I chose this project because it relates to Electrical Engineering, and I hope to work on an Electrical Grid or data center one day and make it more energy-efficient, so I am starting here. I hope you enjoy reading through and find it interesting. Now let's get into the paper.
+
+## Background: what is net load?
+
+Assuming a simple model, with no own home solar/batteries (people rely solely on the grid), we realize that electricity has to be produced at (nearly) the same time it is used. Thus a grid operator must match the supply to demand every hour. In most of California, U.S., the operator is the **California Independent System Operator,** or CAISO for short. CAISO is a **balancing authority,** and it tries to match the amount of electricity generated to demand to maintain a balance. Its territory covers most of the state and includes major utilities like PG&E, Southern California Edison, and SDG&E (Sacramento and LA are not included).
+
+Of course, we have **controllable sources** such as natural gas, hydropower, imports, and batteries. Then we have the **non-controllable sources** for this project: wind and solar farms that depend on the weather that day. CAISO plans for the energy that has to come from the controllable sources. This is called the **net load**.
+
+$$\text{net load} = \text{demand} - \text{solar generation} - \text{wind generation}.$$
+
+All quantities are calculated in **megawatts (MW)**. Think of a megawatt as enough power to run 800 homes. That sounds like a lot until you realize California is pretty big and has far more than 800 homes. Now a large power plant produces a few hundred to about a thousand MW, and CAISO's demand is usually between 20,000 and 30,000 MW. Because Californians are fairly progressive with solar use, net load drops steeply at midday, when the sun is usually out; then, as the sun goes down and people come home from work or school and need electricity again, demand rises, and so does net load. This is known as the **duck curve** because the net load on the y-axis and the time on the x-axis look like a duck.
+
+Grid operators have to schedule power plants a **day ahead** (important for later on), so they must be accurate; too much and they waste money and produce toxic chemicals for no reason; too little and the grid can shut down.
+
+## Research question
+
+> Using only information available the day before, how accurately can we predict CAISO's net load for each hour, and which model performs best?
+
+This is a **regression** problem, because the outcome is a continuous number of megawatts. The goal is mainly **predictive** (small error on new data). There is also a **descriptive** part: which predictors matter most, and how/if the duck curve has changed from 2019 to 2025. The goal is not inferential. Hourly observations are strongly correlated, so standard errors and p-values from these models would be misleading.
+
+The predictors are limited so that the information a forecaster would get is the same for the models: hour, day, and season; CAISO's own predictions; net load from 2 and 7 days earlier; solar and wind from 2 days earlier; and weather. Weather is **observed** for each hour rather than using a day-ahead weather forecast. The day's actual wind and solar output are **not** used because net load is calculated from them, which would give away the answer.
+
+## Data and sources
+
+The data comes from two U.S. federal agencies:
+
+1.  **Grid data:** the U.S. Energy Information Administration's Form EIA-930, Hourly and Daily Balancing Authority Operations Report, for the CAISO balancing authority (EIA code CISO). It was downloaded as an Excel file from EIA's Hourly Electric Grid Monitor (<https://www.eia.gov/electricity/gridmonitor/>) [1, 2]. The spreadsheet provides hourly demand, CAISO's day-ahead demand forecast, and net generation by fuel type, including solar and wind.
+
+2.  **Weather data:** NOAA's Global Historical Climatology Network-hourly (GHCNh), Version 1 [3]. They provide hourly observations from seven of California’s airports; five are in CAISO’s area of coverage. Temperature and dew point are taken from them (Fresno, San Jose, Long Beach, Ontario, San Diego). Two are near major solar and wind farms (Bakersfield and Palmdale) and are used for the cloud coverage and wind speed in their respective areas.
+
+The final dataset covers January 1, 2019, through December 31, 2025, with one row per hour (61,368 rows). The file `data_cleaning.R` builds it from the 50 raw files (1 EIA file and 49 weather station files). Each variable has been defined in the codebook, `codebook.txt`.
+
+A note on the outcome: rooftop (behind-the-meter) solar is not counted in EIA's solar numbers; instead, it shows up as lower demand. So this project predicts grid-level net load as reported in EIA-930, which is slightly different from the "net demand" CAISO publishes on its own website; this will be discussed in the limitations.
+
+```{r packages}
+library(tidyverse)
+library(tidymodels)
+library(corrplot)
+library(naniar)
+library(knitr)
+tidymodels_prefer()
+```
+
+# Exploratory Data Analysis
+
+## Loading the data
+
+```{r loading-the-data}
+net_load_raw <- read_rds("data/processed/net_load_data.rds")
+flag_counts  <- read_rds("data/processed/flag_counts.rds")
+dim(net_load_raw)
+```
+
+The cleaned-up data set has `r format(nrow(net_load_raw), big.mark = ",")` rows (hours) and `r ncol(net_load_raw)` columns.
+
+Columns are the outcome `net_load`, its three parts (`demand`, `solar`, `wind`), the 24 predictors, and 2 time columns.
+
+The parts that make net load are never used as predictors.
+
+```{r variable-table, echo = FALSE}
+tibble(
+  Group = c("Calendar", "Grid (known a day ahead)", "Weather: load centers",
+            "Weather: supply side"),
+  Predictors = c("hour, day_of_week, month, year, holiday",
+                 "demand_forecast, net_load_lag48, net_load_lag168, solar_lag48, wind_lag48",
+                 "temp_ and dew_ at Fresno, San Jose, Long Beach, Ontario, San Diego",
+                 "cloud_ and wind_speed_ at Bakersfield, Palmdale"),
+  Count = c(5, 5, 10, 4)
+) %>%
+  kable(caption = "The 24 predictors", booktabs = TRUE)
+```
+
+The `hour`, `day_of_week`, and `month` are all categorical variables. `holiday` is 0/1, 0 implies no holiday, 1 is a holiday. Everything else is a number variable. The lag variables are values from 48 hours or two days and 168 hours or one week earlier. Two days is the shortest lag that a day ahead forecaster will know. For example if we want tomorrow's 8 P.M., the value 24 hours earlier is tonight's 8 P.M., which has not happened yet when the forecast is made, thus we use yesterday's which is how we get 48 hours.
+
+## Distribution of the outcome
+
+```{r hist-net-load, fig.cap = "Distribution of hourly net load, 2019-2025."}
+net_load_eda <- net_load_raw %>% filter(!is.na(net_load))
+
+ggplot(net_load_eda, aes(x = net_load / 1000)) +
+  geom_histogram(bins = 60, fill = "darkred", color = "white") +
+  labs(x = "Net load (GW = 1,000 MW)", y = "Number of hours") +
+  theme_minimal()
+```
+
+```{r net-load-summary}
+net_load_eda %>%
+  summarise(mean = mean(net_load), median = median(net_load),
+            sd = sd(net_load), min = min(net_load), max = max(net_load)) %>%
+  round() %>%
+  kable(caption = "Summary of net load (MW)", booktabs = TRUE,
+        format.args = list(big.mark = ","))
+```
+
+Net load ranges from `r format(min(net_load_eda$net_load), big.mark = ",")` MW to `r format(max(net_load_eda$net_load), big.mark = ",")` MW. It averages a value of about 19,000 MW and has a standard deviation of `r format(round(sd(net_load_eda$net_load), -2), big.mark = ",")` MW.
+
+The histogram has a clear peak at \~20,000 MW and a low-side shoulder between 10 and 15 thousand MW. These are mainly midday hours, when solar output is high and demand is relatively low. Even with the right tail (going to about 47,000 MW), the shoulder outweighs it and pulls the mean just under the median.
+
+The standard deviation is a good baseline, as a model that just guessed the mean every time would have an error of about `r format(round(sd(net_load_eda$net_load), -2), big.mark = ",")` MW.
+
+## The duck curve, and how/if it changed
+
+```{r duck-curve, fig.cap = "Average net load by hour of day, one line per year."}
+duck <- net_load_eda %>%
+  filter(year >= 2019) %>%
+  group_by(year, hour) %>%
+  summarise(avg_net_load = mean(net_load), .groups = "drop")
+
+ggplot(duck, aes(x = hour, y = avg_net_load / 1000, color = factor(year))) +
+  geom_line(linewidth = 1) +
+  scale_x_continuous(breaks = seq(0, 24, 3)) +
+  labs(x = "Hour of day (hour ending, Pacific time)",
+       y = "Average net load (GW)", color = "Year") +
+  theme_minimal()
+```
+
+```{r duck-numbers, echo = FALSE}
+duck_1pm  <- duck %>% filter(hour == 13)
+dip_2019  <- duck_1pm$avg_net_load[duck_1pm$year == 2019]
+dip_2025  <- duck_1pm$avg_net_load[duck_1pm$year == 2025]
+```
+
+Here is the aforementioned duck curve. At a glance, each year follows the same pattern; however, there is a noticeable shift in the x- and y-directions. The most noticeable pattern is the midday dip which at 1 P.M. fell from `r format(round(dip_2019), big.mark = ",")` MW in 2019 to `r format(round(dip_2025), big.mark = ",")` MW in 2025, a drop of `r round(100 * (1 - dip_2025 / dip_2019))`%. This is almost certainly because of the rise of solar usage in California. The shift in x direction is less certain.
+
+This is why we use `year` as a predictor; the hour and the net load on any day are heavily dependent on it, at least by eye for now; later we will see whether or not that is true. This could mean that when the models use time-ordered cross-validation, they may not predict 2025 as accurately.
+
+## Net load by hour and month
+
+```{r heatmap, fig.cap = "Average net load (GW) for every combination of month and hour."}
+net_load_eda %>%
+  group_by(month, hour) %>%
+  summarise(avg_net_load = mean(net_load), .groups = "drop") %>%
+  ggplot(aes(x = hour, y = fct_rev(month), fill = avg_net_load / 1000)) +
+  geom_tile() +
+  scale_fill_viridis_c(name = "GW") +
+  scale_x_continuous(breaks = seq(0, 24, 3)) +
+  labs(x = "Hour of day", y = NULL) +
+  theme_minimal()
+```
+
+This heat map shows hours of the day on the x-axis and months (seasons) on the y-axis. The darker (colder) spots on the map mean less net load (GW), and brighter (warmer) spots imply more GW. The lowest is around 2 P.M. in April, which intuitively makes sense, as it has strong sun and more calm temperatures. The high is around 9 P.M. in August, as the sun has just set but it's still very warm outside. Also, the midday dip is much less noticeable in winter and summer, as electricity use is ramped up then.
+
+It is pretty clear by eye that the hour and month are correlated; thus, tree-based models may handle this better.
+
+## Weather and net load
+
+```{r weather-scatter, fig.cap = "Net load against Fresno temperature, at midday and in the evening. Red curve: quadratic fit."}
+temp_periods <- net_load_eda %>%
+  mutate(period = case_when(hour %in% 10:15 ~ "Midday (9 AM - 3 PM)",
+                            hour %in% 17:22 ~ "Evening (4 PM - 10 PM)"),
+         period = factor(period, levels = c("Midday (9 AM - 3 PM)",
+                                            "Evening (4 PM - 10 PM)"))) %>%
+  filter(!is.na(period), !is.na(temp_fresno))
+
+ggplot(temp_periods, aes(x = temp_fresno, y = net_load / 1000)) +
+  geom_point(alpha = 0.04, size = 0.5) +
+  geom_smooth(method = "lm", formula = y ~ poly(x, 2), color = "red") +
+  facet_wrap(~ period) +
+  labs(x = "Fresno temperature (F)", y = "Net load (GW)") +
+  theme_minimal()
+```
+
+```{r temp-bins}
+temp_periods %>%
+  mutate(temp_range = cut(temp_fresno, breaks = c(-Inf, 50, 60, 80, 90, Inf),
+                          labels = c("below 50 F", "50-60 F", "60-80 F",
+                                     "80-90 F", "above 90 F"))) %>%
+  group_by(period, temp_range) %>%
+  summarise(avg_net_load = round(mean(net_load)), .groups = "drop") %>%
+  pivot_wider(names_from = period, values_from = avg_net_load) %>%
+  kable(caption = "Average net load (MW) by Fresno temperature",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+```{r cloud-table}
+net_load_eda %>%
+  filter(hour %in% 11:14, !is.na(cloud_bakersfield)) %>%
+  mutate(sky = case_when(cloud_bakersfield == 0 ~ "Clear (0 oktas)",
+                         cloud_bakersfield <= 4 ~ "Partly cloudy (1-4)",
+                         cloud_bakersfield <= 7 ~ "Mostly cloudy (5-7)",
+                         TRUE ~ "Overcast (8)"),
+         sky = factor(sky, levels = c("Clear (0 oktas)", "Partly cloudy (1-4)", "Mostly cloudy (5-7)", "Overcast (8)"))) %>%
+  group_by(sky) %>%
+  summarise(hours = n(), avg_net_load = round(mean(net_load))) %>%
+  arrange(sky) %>%
+  kable(caption = "Midday (10 AM-2 PM) net load by Bakersfield sky cover",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+```{r cloud-numbers}
+mid <- net_load_eda %>% filter(hour %in% 11:14, !is.na(cloud_bakersfield))
+clear_mid    <- mean(mid$net_load[mid$cloud_bakersfield == 0])
+overcast_mid <- mean(mid$net_load[mid$cloud_bakersfield == 8])
+
+within_month <- mid %>%
+  filter(cloud_bakersfield %in% c(0, 8)) %>%
+  group_by(month) %>%
+  summarise(diff = mean(net_load[cloud_bakersfield == 8]) -
+                   mean(net_load[cloud_bakersfield == 0]),
+            n_overcast = sum(cloud_bakersfield == 8)) %>%
+  filter(n_overcast > 0)
+cloud_effect <- weighted.mean(within_month$diff, within_month$n_overcast)
+
+within_month %>%
+  mutate(diff = round(diff)) %>%
+  kable(caption = "Midday net load, overcast minus clear (MW), within each month",
+        booktabs = TRUE, col.names = c("Month", "Overcast - clear (MW)",
+                                       "Overcast hours"),
+        format.args = list(big.mark = ","))
+round(cloud_effect)
+```
+
+Temperature is concave up, first decreasing then increasing, switching at approximately 70F in both cases. It's also lowest at 60-80 F and higher on both cold and hot days mainly because heating/cooling for households is only needed when the temperature is lower/higher.
+
+Thus any linear fit would most likely not appropriately fit this type of curve, which will lead us to believe a more flexible model may do better, a recurring theme in this project.
+
+We see that the clouds at midday overcast skies at Bakersfield have an average net load of `r format(round(overcast_mid), big.mark = ",")` MW, compared to `r format(round(clear_mid), big.mark = ",")` MW under clear skies.
+
+However, overcast skies are more likely in winter months, so there may be a correlation between the two. To check, the same comparison is made within each month; however, overcast hours still averaged around `r format(round(cloud_effect, -1), big.mark = ",")` MW more than clear hours in the same month, which makes sense since cloud would cut down solar input.
+
+The pattern is not the same across different cloud levels. Only when it was fully overcast did a noticeable difference stand out. However, this is just one weather station for a lot of clouds across California.
+
+But the overcast effect still has an impact over months, so keeping cloud as a predictor is valid.
+
+## Correlations
+
+```{r corrplot, fig.cap = "Correlation matrix of the outcome and numeric predictors (pairwise complete observations).", fig.height = 6.5}
+net_load_eda %>%
+  select(net_load, demand_forecast, net_load_lag48, net_load_lag168,
+         solar_lag48, wind_lag48, starts_with("temp_"), starts_with("dew_"),
+         starts_with("cloud_"), starts_with("wind_speed_"), year) %>%
+  cor(use = "pairwise.complete.obs") %>%
+  corrplot(method = "color", type = "lower", tl.cex = 0.7, tl.col = "black")
+```
+
+```{r cor-values, echo = FALSE}
+cors <- net_load_eda %>%
+  select(net_load, net_load_lag48, net_load_lag168, demand_forecast,
+         solar_lag48, temp_fresno, dew_san_diego) %>%
+  cor(use = "pairwise.complete.obs")
+```
+
+For those who are unaware, the correlations on the diagonal should be ignored, as each is a variable's correlation with itself. Lagged net loads have extremely high correlation with each other, basically stating the net load today is heavily correlated with the net load two days ago (`r round(cors["net_load", "net_load_lag48"], 2)`) and a week ago (`r round(cors["net_load", "net_load_lag168"], 2)`). CAISO's own demand forecast turns out to have a lower correlation with net load at `r round(cors["net_load", "demand_forecast"], 2)`. Solar output two days earlier is correlated negatively with net load (`r round(cors["net_load", "solar_lag48"], 2)`). Lastly, the weather variables are strongly correlated with each other; intuitively, this is because they are all located in California, and even though it is vast, the weather across it is relatively similar.
+
+## Missing data
+
+```{r missing-plot, fig.cap = "Percent of hours missing, by variable.", fig.height = 5}
+net_load_raw %>%
+  select(-datetime_utc, -local_date) %>%
+  gg_miss_var(show_pct = TRUE)
+```
+
+```{r missing-numbers, echo = FALSE}
+n_missing_y   <- sum(is.na(net_load_raw$net_load))
+n_rows_any_na <- net_load_raw %>%
+  select(demand_forecast, net_load_lag48:wind_speed_palmdale) %>%
+  complete.cases() %>% `!` %>% sum()
+```
+
+Here are the missing-data percentages for each variable. It is fairly rare, with most below 0.5% and the largest at 1.5%. There are three main things to discuss. First were the bad values. These bad, incorrect, or impossible data points were set to missing. EIA publishes its values exactly as it receives them; for example, a report in Dec 2019 showed demand at 14 MW, while CAISO's own numbers were 24,683 MW. The rules for what counts as a bad value are in `data_cleaning.R`. First is the ratio rule: demand below 70% of CAISO's own day-ahead forecast indicates a major error somewhere. Second is a spike rule: if an isolated one-hour spike differs from both neighboring hours by more than 3,000 MW (1,500 MW for wind), in the same direction, then it is flagged. Requiring the same directions helps us account for sunrise and sunset.
+
+The outcome is missing for `r n_missing_y` hours (`r round(100 * n_missing_y / nrow(net_load_raw), 2)`%). Demand, solar, or wind were missing in the source file or flagged above; they normally appear in clusters. These rows were dropped, not imputed, because I did not want to train the model and be graded on made-up values; this removed approximately 0.3% of the data, which is fairly negligible.
+
+Missing predictors, however, are imputed: `r format(n_rows_any_na, big.mark = ",")` rows (`r round(100 * n_rows_any_na / nrow(net_load_raw), 1)`%) are missing at least one predictor. Dropping them would waste data. Weather values were also checked during cleaning, and each missing predictor was filled with linear imputation.
+
+# Data Splitting and Cross-Validation
+
+```{r model-data}
+net_load_model <- net_load_raw %>%
+  filter(!is.na(net_load)) %>%
+  mutate(hour        = factor(hour),
+         day_of_week = factor(day_of_week, ordered = FALSE),
+         month       = factor(month, ordered = FALSE))
+```
+
+This makes `hour`, `day_of_week`, and `month` unordered factors, so they become dummy variables. If we let `hour` be a number then it would make a linear relationship with the hour of the day and the duck curve is clearly not linear.
+
+## Training/testing split
+
+To judge each model properly we break the data up into training and testing data. The models train on the training data and get tested on the testing data. Training set is 75% and testing data is 25%.
+
+```{r split}
+set.seed(131)
+net_split <- initial_split(net_load_model, prop = 0.75, strata = net_load)
+net_train <- training(net_split)
+net_test  <- testing(net_split)
+
+c(train = nrow(net_train), test = nrow(net_test),
+  train_share = round(nrow(net_train) / nrow(net_load_model), 3))
+
+stopifnot(identical(net_split$in_id, read_rds("models/train_rows.rds")))
+```
+
+The splits are stratified on net load; R cuts and puts it into four quartiles so the training set is guaranteed to have a proportional share of low, typical, and high net loads. Without this, the training set could get extremely unlucky and end up with only high net loads.
+
+The seed is set to 131 so the random split is the same each time, allowing the report to be run and the results to stay the same.
+
+## k-fold cross-validation
+
+All tunable models have adjustable settings (hyperparameters) that are not learned from data but chosen. To compare which are best for the model, we test them without using the testing set; that is, k-fold cross-validation.
+
+The training set gets split into k=5 equal parts called folds. Then it fits the model on k-1=4 folds and finds its error on the 5th fold it had not yet seen. This is then repeated k times so every fold is held out once.
+
+```{r folds}
+net_folds <- vfold_cv(net_train, v = 5, strata = net_load)
+net_folds
+
+
+saved_folds <- read_rds("models/kfold/lm.rds")$splits
+stopifnot(identical(map(net_folds$splits, "in_id"), map(saved_folds, "in_id")))
+```
+
+The folds are also stratified on the net load for the same reason we do it for the split.
+
+***Important*** Adjacent hours are very similar. 2 P.M. looks a lot like 1 P.M. With random folds, the models will likely train on hours right next to the ones they will be tested on. This could be a catastrophic flaw, as the random-fold error will look much better than it should. This is why we later do Time-Ordered Cross-Validation to see how "catastrophic" this really is.
+
+# Model Fitting
+
+## Recipe
+
+```{r recipe}
+model_formula <- net_load ~ hour + day_of_week + month + year + holiday +
+  demand_forecast + net_load_lag48 + net_load_lag168 + solar_lag48 + wind_lag48 +
+  temp_fresno + temp_san_jose + temp_long_beach + temp_ontario + temp_san_diego +
+  dew_fresno + dew_san_jose + dew_long_beach + dew_ontario + dew_san_diego +
+  cloud_bakersfield + cloud_palmdale + wind_speed_bakersfield + wind_speed_palmdale
+
+make_recipe <- function(train) {
+  recipe(model_formula, data = train) %>%
+    step_impute_linear(all_numeric_predictors(),
+                       impute_with = imp_vars(hour, day_of_week, month, year)) %>%
+    step_dummy(all_nominal_predictors()) %>%
+    step_normalize(all_predictors())
+}
+
+net_recipe <- make_recipe(net_train)
+prep(net_recipe) %>% bake(new_data = NULL) %>% dim()
+```
+
+The recipe does what we already discussed: imputes missing numeric predictors using linear regression, dummy-codes the categorical predictors, and normalizes every predictor (mean of 0 and standard deviation of 1). This matters because predictors in thousands of MW sit next to 0/1 dummy variables, and KNN and elastic net are sensitive to scale.
+
+After these steps there are `r ncol(prep(net_recipe) %>% bake(new_data = NULL)) - 1` predictor columns.
+
+## Models
+
+There were five types of model fitted, from simplest to most flexible they appear:
+
+```{r model-specs}
+lm_model <- linear_reg() %>%
+  set_engine("lm")
+
+en_model <- linear_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet")
+
+knn_model <- nearest_neighbor(neighbors = tune()) %>%
+  set_engine("kknn") %>%
+  set_mode("regression")
+
+rf_model <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("regression")
+
+bt_model <- boost_tree(trees = tune(), learn_rate = tune(), tree_depth = tune()) %>%
+  set_engine("xgboost") %>%
+  set_mode("regression")
+```
+
+There are linear regression, Elastic Net (hyperparameters: penalty and mixture), K-nearest neighbors (hyperparameters: neighbors), Random forest(hyperparameters: mtry, trees, min_n), and Boosted Trees (hyperparameters: trees, learn_rate, tree_depth).
+
+## Tuning grids
+
+```{r grids}
+en_grid  <- grid_regular(penalty(range = c(-3, 3)),
+                         mixture(range = c(0, 1)),
+                         levels = 10)
+knn_grid <- grid_regular(neighbors(range = c(5, 45)),
+                         levels = 5)
+rf_grid  <- grid_regular(mtry(range = c(4, 32)),
+                         trees(range = c(100, 300)),
+                         min_n(range = c(5, 25)),
+                         levels = c(mtry = 3, trees = 2, min_n = 2))
+bt_grid  <- grid_regular(trees(range = c(500, 2000)),
+                         learn_rate(range = c(-2, -0.5)),
+                         tree_depth(range = c(4, 12)),
+                         levels = c(trees = 4, learn_rate = 4, tree_depth = 3))
+
+c(elastic_net = nrow(en_grid), knn = nrow(knn_grid),
+  random_forest = nrow(rf_grid), boosted_trees = nrow(bt_grid))
+```
+
+The elastic net penalty is on a log base 10 scale, so it goes from 0.001 to 1000. KNN has a k from 5 to 45. Random forest, mtry is 4,18,32, trees 100 - 300, and min_n 5 to 25. Boosted Trees has learning rate of 0.01, 0.03, 0.1 and 0.32 with 500 to 2000 trees and depths of 4,8,12.
+
+## Fitting the models to the folds
+
+```{r workflows}
+make_workflow <- function(model, recipe) {
+  workflow() %>% add_model(model) %>% add_recipe(recipe)
+}
+
+lm_wf  <- make_workflow(lm_model, net_recipe)
+en_wf  <- make_workflow(en_model, net_recipe)
+knn_wf <- make_workflow(knn_model, net_recipe)
+rf_wf  <- make_workflow(rf_model, net_recipe)
+bt_wf  <- make_workflow(bt_model, net_recipe)
+```
+
+Each model is combined with the recipe in a workflow; in each fold, the recipe is estimated on the 4 fitting folds only, and then applied to the held out fold. Tuning all the models takes a long time so it was run once in a separate script `model_tuning.R`. That script calls the same code and saves the results.
+
+```{r tuning-code, eval = FALSE}
+# DO NOT run this it will take forever, and if you have a slow computer like mine your mouse won't even move to be able to click the stop
+reg_metrics <- metric_set(rmse, rsq, mae)
+lm_res  <- fit_resamples(lm_wf, resamples = net_folds, metrics = reg_metrics)
+en_res  <- tune_grid(en_wf,  resamples = net_folds, grid = en_grid,  metrics = reg_metrics)
+knn_res <- tune_grid(knn_wf, resamples = net_folds, grid = knn_grid, metrics = reg_metrics)
+rf_res  <- tune_grid(rf_wf,  resamples = net_folds, grid = rf_grid,  metrics = reg_metrics)
+bt_res  <- tune_grid(bt_wf,  resamples = net_folds, grid = bt_grid,  metrics = reg_metrics)
+```
+
+```{r load-tuning}
+lm_res  <- read_rds("models/kfold/lm.rds")
+en_res  <- read_rds("models/kfold/elastic_net.rds")
+knn_res <- read_rds("models/kfold/knn.rds")
+rf_res  <- read_rds("models/kfold/random_forest.rds")
+bt_res  <- read_rds("models/kfold/boosted_trees.rds")
+```
+
+RMSE measures performance.
+
+$$\text{RMSE} = \sqrt{\frac{1}{n}\sum_{i=1}^{n} (y_i - \hat{y}_i)^2}.$$ It is in MW. RMSE is nice because large misses count extra, which is what the grid operators worry about the most. R-squared and mean absolute error were also recorded.
+
+## Tuning results
+
+```{r tuning-plots-en, fig.cap = "Elastic net: cross-validated RMSE by penalty and mixture.", fig.height = 3.5}
+autoplot(en_res, metric = "rmse") +
+  scale_color_discrete(labels = ~ format(round(as.numeric(.x), 2), nsmall = 2)) +
+  theme_minimal()
+```
+
+```{r tuning-plots-knn, fig.cap = "KNN: cross-validated RMSE by number of neighbors.", fig.height = 3}
+autoplot(knn_res, metric = "rmse") + theme_minimal()
+```
+
+```{r tuning-plots-rf, fig.cap = "Random forest: cross-validated RMSE by mtry, trees, and min\\_n.", fig.height = 3.5}
+autoplot(rf_res, metric = "rmse") + theme_minimal()
+```
+
+```{r tuning-plots-bt, fig.cap = "Boosted trees: cross-validated RMSE by number of trees, learning rate, and tree depth.", fig.height = 3.5}
+autoplot(bt_res, metric = "rmse") + theme_minimal()
+```
+
+```{r tuning-edges}
+rf_rmse <- collect_metrics(rf_res) %>% filter(.metric == "rmse", mtry == 32)
+bt_rmse <- collect_metrics(bt_res) %>%
+  filter(.metric == "rmse", tree_depth == 8, near(learn_rate, 0.1))
+
+# random forest: effect of trees (at min_n = 5) and of min_n (at 300 trees)
+rf_trees_gain <- round(rf_rmse$mean[rf_rmse$trees == 100 & rf_rmse$min_n == 5] -
+                       rf_rmse$mean[rf_rmse$trees == 300 & rf_rmse$min_n == 5])
+rf_minn_gain  <- round(rf_rmse$mean[rf_rmse$trees == 300 & rf_rmse$min_n == 25] -
+                       rf_rmse$mean[rf_rmse$trees == 300 & rf_rmse$min_n == 5])
+rf_gap <- round(min(rf_rmse$mean) - min(bt_rmse$mean))
+
+# boosted trees: effect of going from 1,500 to 2,000 trees
+bt_trees_gain <- round(bt_rmse$mean[bt_rmse$trees == 1500] -
+                       bt_rmse$mean[bt_rmse$trees == 2000])
+
+c(rf_trees_gain = rf_trees_gain, rf_minn_gain = rf_minn_gain,
+  rf_gap = rf_gap, bt_trees_gain = bt_trees_gain)
+```
+
+In all the graphs, the RMSE is on the y-axis, and the hyperparameters are on the x-axis.
+
+In Elastic Net, the errors are mostly flat until x \~= 1, then rise as the penalty gets large and shrinks the coefficients too much. With about 37,000 rows per fold and only 61 predictors, least squares does not overfit, so shrinkage has nothing to fix. Thus the best elastic net is basically the unpenalized linear model.
+
+KNN at k=15 is the best, but not by much; all KNNs have very high RMSE regardless of k.
+
+Random forest at 300 trees does slightly better than 100 trees. `min_n` going from 25 to 5 improves it by `r rf_minn_gain` MW. `mtry` at 4 is the worst by far and 18 and 32 are fairly similar, but 32 is slightly better.
+
+For Boosted Trees, a tree depth of 8 is best, as is a learning rate of 0.1. Depth 12 is consistently the worst. More trees seem to help, but the gains flatten out near the end.
+
+```{r best-table}
+best_of <- function(res, name) {
+  best <- select_best(res, metric = "rmse")
+  collect_metrics(res) %>%
+    filter(.config == best$.config) %>%
+    select(.metric, mean, std_err) %>%
+    pivot_wider(names_from = .metric, values_from = c(mean, std_err)) %>%
+    mutate(model = name, .before = 1)
+}
+
+kfold_results <- bind_rows(
+  best_of(lm_res,  "Linear regression"),
+  best_of(en_res,  "Elastic net"),
+  best_of(knn_res, "K-nearest neighbors"),
+  best_of(rf_res,  "Random forest"),
+  best_of(bt_res,  "Boosted trees")
+) %>%
+  arrange(mean_rmse)
+
+kfold_results %>%
+  transmute(Model = model,
+            `CV RMSE (MW)` = round(mean_rmse),
+            `Std. error` = round(std_err_rmse, 1),
+            `CV MAE (MW)` = round(mean_mae),
+            `CV R-squared` = round(mean_rsq, 3)) %>%
+  kable(caption = "Best version of each model, 5-fold cross-validation",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+```{r best-params}
+bind_rows(
+  select_best(en_res,  metric = "rmse") %>% mutate(model = "Elastic net"),
+  select_best(knn_res, metric = "rmse") %>% mutate(model = "K-nearest neighbors"),
+  select_best(rf_res,  metric = "rmse") %>% mutate(model = "Random forest"),
+  select_best(bt_res,  metric = "rmse") %>% mutate(model = "Boosted trees")
+) %>%
+  select(model, penalty, mixture, neighbors, mtry, trees, min_n,
+         learn_rate, tree_depth) %>%
+  mutate(across(c(penalty, learn_rate), ~ signif(.x, 3)),
+         mixture = round(mixture, 3)) %>%
+  kable(caption = "Hyperparameters of the best version of each model",
+        booktabs = TRUE)
+```
+
+```{r rmse-bars, fig.cap = "Cross-validated RMSE of the best version of each model (error bars: plus or minus one standard error).", fig.height = 3}
+ggplot(kfold_results, aes(x = reorder(model, -mean_rmse), y = mean_rmse)) +
+  geom_col(fill = "steelblue") +
+  geom_errorbar(aes(ymin = mean_rmse - std_err_rmse,
+                    ymax = mean_rmse + std_err_rmse), width = 0.3) +
+  coord_flip() +
+  labs(x = NULL, y = "Cross-validated RMSE (MW)") +
+  theme_minimal()
+```
+
+It's not even close; Boosted trees are the best model by a wide margin, with a cross-validated RMSE of `r format(round(kfold_results$mean_rmse[1]), big.mark = ",")` MW. Random forest is second at `r format(round(kfold_results$mean_rmse[kfold_results$model == "Random forest"]), big.mark = ",")` MW, followed by linear regression and elastic net (nearly tied), with KNN last.
+
+The standard errors are relatively small (single digits to about 10 MW) compared to the differences between models, so the ranking is not a fluke of how the folds were drawn. The tree models win because, as the EDA showed, hour, month, and temperature interact and bend. Trees learn and mold to those shapes automatically. At the same time, linear models have to treat each predictor's effect as additive, which we anticipated as we built the models.
+
+# Model Selection and Performance
+
+## Fitting the best model to the training set
+
+```{r final-fit}
+best_bt <- select_best(bt_res, metric = "rmse")
+best_bt
+
+final_wf  <- finalize_workflow(bt_wf, best_bt)
+final_fit <- fit(final_wf, data = net_train)
+```
+
+The best parameters for the boosted trees is 2000 trees, a tree depth of 8 and a learn rate of 0.1.
+
+## Performance on the testing set
+
+```{r test-metrics}
+reg_metrics <- metric_set(rmse, rsq, mae)
+
+test_pred <- augment(final_fit, new_data = net_test)
+
+test_metrics <- reg_metrics(test_pred, truth = net_load, estimate = .pred)
+test_metrics
+
+
+test_rsq_trad <- rsq_trad_vec(test_pred$net_load, test_pred$.pred)
+test_bias     <- mean(test_pred$.pred - test_pred$net_load)
+c(rsq_trad = round(test_rsq_trad, 3), bias = round(test_bias, 1))
+```
+
+```{r baseline}
+
+naive_rows <- !is.na(test_pred$net_load_lag168)
+naive_rmse <- rmse(test_pred[naive_rows, ], truth = net_load,
+                   estimate = net_load_lag168)
+model_rmse_same_rows <- rmse(test_pred[naive_rows, ], truth = net_load,
+                             estimate = .pred)
+c(rows_dropped = sum(!naive_rows), naive = round(naive_rmse$.estimate),
+  model_same_rows = round(model_rmse_same_rows$.estimate))
+```
+
+```{r test-numbers, echo = FALSE}
+test_rmse <- test_metrics$.estimate[test_metrics$.metric == "rmse"]
+test_rsq  <- test_metrics$.estimate[test_metrics$.metric == "rsq"]
+test_mae  <- test_metrics$.estimate[test_metrics$.metric == "mae"]
+cv_rmse   <- kfold_results$mean_rmse[kfold_results$model == "Boosted trees"]
+```
+
+We see that for the final boosted tree model has a testing RMSE of `r format(round(test_rmse), big.mark = ",")` MW. Its R-squared is `r round(test_rsq, 3)` (squared correlation), and its traditional R-squared ($1 - \text{SSE}/\text{SST}$) is `r round(test_rsq_trad, 3)`: it explains about `r round(100 * test_rsq_trad)`% of the hour-to-hour variation in net load. Its MAE is `r format(round(test_mae), big.mark = ",")` MW, so the typical miss is under 1,000 MW.
+
+These numbers may not make sense, so to provide some perspective, the net load averages about 19,000 MW, so a typical miss is 4-6%. The basic idea of "same hour as last week" has an RMSE of `r format(round(naive_rmse$.estimate), big.mark = ",")` MW. Thus, the model's RMSE is `r format(round(model_rmse_same_rows$.estimate), big.mark = ",")` MW, so it cuts the benchmark's error by `r round(100 * (1 - model_rmse_same_rows$.estimate / naive_rmse$.estimate))`%. The model's testing RMSE is close to its cross-validated RMSE (`r format(round(cv_rmse), big.mark = ",")` MW), and slightly lower, because the final model was trained on all of the training data rather than 4/5 of it.
+
+So the cross-validation estimate was reliable for data drawn the same way as the training data. Section 6 checks how it holds up on a truly unseen future year.
+
+```{r pred-vs-actual, fig.cap = "Predicted against actual net load on the testing set. Dashed line: perfect prediction.", fig.height = 4.5}
+ggplot(test_pred, aes(x = net_load / 1000, y = .pred / 1000)) +
+  geom_point(alpha = 0.1, size = 0.6) +
+  geom_abline(linetype = "dashed", color = "yellow") +
+  coord_equal() +
+  labs(x = "Actual net load (GW)", y = "Predicted net load (GW)") +
+  theme_minimal()
+```
+
+```{r error-by-hour, fig.cap = "Testing-set RMSE by hour of day.", fig.height = 3}
+test_pred %>%
+  group_by(hour) %>%
+  rmse(truth = net_load, estimate = .pred) %>%
+  ggplot(aes(x = as.integer(as.character(hour)), y = .estimate)) +
+  geom_col(fill = "steelblue") +
+  scale_x_continuous(breaks = seq(0, 24, 3)) +
+  labs(x = "Hour of day", y = "Testing RMSE (MW)") +
+  theme_minimal()
+```
+
+The predicted-versus-actual net load plot shows data points packed relatively tightly around the near-perfect prediction line across the full range of values. There is no sign indicating that the model is over- or underfitting low, medium or high net load values. The average error/bias is `r round(test_bias, 1)` MW, which in this case is essentially negligible.
+
+However, the errors are not evenly spread throughout the day; the smallest errors occur around 2 to 5 A.M. (\~550 MW), when there is no solar and demand is constant. The largest discrepancy is in the late afternoon, from 3 to 6 P.M. (\~1600 MW), when solar output tends to fall off fast, the day is still hot or cold, and people start coming home and becoming more active on the grid. There is also a small bump in the morning.
+
+Noticeably, the 24th hour also has a small bump. It is larger than the 23rd and 1st hours. Most of the hours follow a path where you could imagine smooth curves going concave up dec, inc, concave down inc dec, etc., but the 24th hour is a spike. There seems to be no reasonable explanation as to why this is.
+
+## Variable importance
+
+```{r importance, fig.cap = "The 15 most important predictors in the final boosted tree model (gain).", fig.height = 4}
+
+importance <- xgboost::xgb.importance(model = extract_fit_engine(final_fit)) %>%
+  as_tibble()
+
+importance %>%
+  slice_max(Gain, n = 15) %>%
+  ggplot(aes(x = Gain, y = reorder(Feature, Gain))) +
+  geom_col(fill = "steelblue") +
+  labs(x = "Importance (gain)", y = NULL) +
+  theme_minimal()
+```
+
+Net load two days earlier is clearly the most important. By itself, it makes up over three-fifths of the model's total gain. Next comes CAISO's own day-ahead demand forecast, then net load from a week earlier, solar two days earlier, and wind speed in Palmdale.
+
+These results are pretty similar to the correlation matrix earlier. Obviously, net load from the previous days is very important; so are the solar and wind data. Most other weather stations and the year seem to have a negligible impact.
+
+# Time-Ordered Cross-Validation
+
+This is where we reach the second part, as I noted earlier in the Important Caveat. Since neighboring hours are nearly identical, the model can predict what it just saw; thus, we test it by year. A real forecaster only has the past. Thus this is a more reasonable and fair test. Train the model only on earlier years, validate on a later year and test on a year the model has never seen before. This section repeats the analysis with the same recipe, models, and tuning grids; only the split and folds will change.
+
+## Time-ordered split and folds
+
+```{r ts-split}
+ts_train <- net_load_model %>% filter(year <= 2024) %>% arrange(datetime_utc)
+ts_test  <- net_load_model %>% filter(year == 2025) %>% arrange(datetime_utc)
+
+c(train = nrow(ts_train), test = nrow(ts_test),
+  train_share = round(nrow(ts_train) / nrow(net_load_model), 3))
+
+ts_folds <- sliding_period(ts_train, index = local_date, period = "year",
+                           lookback = Inf, assess_stop = 1, skip = 2)
+```
+
+```{r ts-fold-table}
+tibble(fold = seq_along(ts_folds$splits),
+       train_years = map_chr(ts_folds$splits, ~ paste(range(year(analysis(.x)$local_date)),
+                                                      collapse = "-")),
+       train_rows = map_int(ts_folds$splits, ~ nrow(analysis(.x))),
+       validation_year = map_chr(ts_folds$splits, ~ paste(unique(year(assessment(.x)$local_date)),
+                                                          collapse = ","))
+) %>%
+  kable(caption = "Time-ordered folds (expanding window)", booktabs = TRUE,
+        format.args = list(big.mark = ","))
+```
+
+For the test set, all of 2025 will be held out. The training set is 2019-2024, which is `r round(100 * nrow(ts_train) / nrow(net_load_model))`% of the data. For the folds, `sliding_period()` uses an expanding window; each fold trains on every year up to year t and validates on year t+1. The first two folds are skipped because they wouldn't have enough data to train meaningfully. There is no stratification on these folds, because then it would shuffle hours between years, which is precisely what this section is meant to avoid.
+
+```{r ts-load}
+ts_res <- list(
+  "Linear regression"   = read_rds("models/time_ordered/lm.rds"),
+  "Elastic net"         = read_rds("models/time_ordered/elastic_net.rds"),
+  "K-nearest neighbors" = read_rds("models/time_ordered/knn.rds"),
+  "Random forest"       = read_rds("models/time_ordered/random_forest.rds"),
+  "Boosted trees"       = read_rds("models/time_ordered/boosted_trees.rds")
+)
+
+ts_results <- imap_dfr(ts_res, best_of) %>% arrange(mean_rmse)
+```
+
+```{r ts-compare}
+ts_results %>%
+  select(model, ts_rmse = mean_rmse) %>%
+  left_join(kfold_results %>% select(model, kfold_rmse = mean_rmse), by = "model") %>%
+  transmute(Model = model,
+            `Random 5-fold CV RMSE` = round(kfold_rmse),
+            `Time-ordered CV RMSE` = round(ts_rmse),
+            `Increase` = paste0(round(100 * (ts_rmse / kfold_rmse - 1)), "%")) %>%
+  kable(caption = "Best cross-validated RMSE (MW): random folds vs. time-ordered folds",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+Every model did worse when it had to predict a future it had never seen, but not by the same amount. More flexible models lost the most: Boosted trees went from `r format(round(kfold_results$mean_rmse[kfold_results$model == "Boosted trees"]), big.mark = ",")` MW to `r format(round(ts_results$mean_rmse[ts_results$model == "Boosted trees"]), big.mark = ",")` MW. In the previous random folds, the tree model might have just memorized the hours right around each other, but it loses that capability now.
+
+Linear and elastic net barely changed. The ranking mostly holds: boosted trees are still the best, followed by random forest, with elastic net and linear regression close behind and KNN last both times. The standard errors are much larger, now closer to 50 to 150MW compared to under 15 MW.
+
+```{r ts-fold-rmse}
+ts_bt_best <- select_best(ts_res[["Boosted trees"]], metric = "rmse")
+collect_metrics(ts_res[["Boosted trees"]], summarize = FALSE) %>%
+  filter(.metric == "rmse", .config == ts_bt_best$.config) %>%
+  mutate(validation_year = as.character(2021:2024), rmse = round(.estimate)) %>%
+  select(validation_year, rmse) %>%
+  kable(caption = "Best boosted tree model: validation RMSE (MW) in each fold",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+```{r ts-autoplot, fig.cap = "Boosted trees under time-ordered cross-validation.", fig.height = 3.5}
+autoplot(ts_res[["Boosted trees"]], metric = "rmse") + theme_minimal()
+```
+
+Additionally, the best boosted model used deep trees (depth of 8) and a fast learning rate (0.1). Under the time-ordered fold it now uses shallow trees (depth of 4) and a slower learning rate (0.03). A depth of 4 is the shallowest on the grid, so a shallower tree might do slightly better. But the gap between depths of 4 and 8 (`r round(min(collect_metrics(ts_res[["Boosted trees"]]) %>% filter(.metric == "rmse", tree_depth == 8) %>% pull(mean)) - ts_results$mean_rmse[ts_results$model == "Boosted trees"])` MW) is smaller than one standard error, so it is unclear.
+
+## Testing the best time-ordered model on 2025
+
+```{r ts-final}
+ts_best_name <- ts_results$model[1]
+ts_best_name
+
+ts_wf <- list(
+  "Linear regression"   = lm_model,
+  "Elastic net"         = en_model,
+  "K-nearest neighbors" = knn_model,
+  "Random forest"       = rf_model,
+  "Boosted trees"       = bt_model
+)[[ts_best_name]] %>%
+  make_workflow(make_recipe(ts_train))
+
+ts_best_params <- select_best(ts_res[[ts_best_name]], metric = "rmse")
+ts_best_params
+
+ts_final_fit <- ts_wf %>%
+  finalize_workflow(ts_best_params) %>%
+  fit(data = ts_train)
+
+ts_pred <- augment(ts_final_fit, new_data = ts_test)
+ts_metrics <- reg_metrics(ts_pred, truth = net_load, estimate = .pred)
+ts_metrics
+ts_rsq_trad <- rsq_trad_vec(ts_pred$net_load, ts_pred$.pred)
+round(ts_rsq_trad, 3)
+
+ts_naive_rows <- !is.na(ts_pred$net_load_lag168)
+ts_naive_rmse <- rmse(ts_pred[ts_naive_rows, ], truth = net_load,
+                      estimate = net_load_lag168)
+ts_model_rmse_same_rows <- rmse(ts_pred[ts_naive_rows, ], truth = net_load,
+                                estimate = .pred)
+c(rows_dropped = sum(!ts_naive_rows), naive = round(ts_naive_rmse$.estimate),
+  model_same_rows = round(ts_model_rmse_same_rows$.estimate))
+```
+
+```{r ts-numbers, echo = FALSE}
+ts_test_rmse <- ts_metrics$.estimate[ts_metrics$.metric == "rmse"]
+ts_test_rsq  <- ts_metrics$.estimate[ts_metrics$.metric == "rsq"]
+ts_test_mae  <- ts_metrics$.estimate[ts_metrics$.metric == "mae"]
+ts_cv_rmse   <- ts_results$mean_rmse[1]
+```
+
+```{r ts-week, fig.cap = "Actual and predicted net load for one week of the 2025 testing set.", fig.height = 3.5}
+ts_pred %>%
+  filter(local_date >= as.Date("2025-08-01"), local_date <= as.Date("2025-08-07")) %>%
+  select(datetime_utc, Actual = net_load, Predicted = .pred) %>%
+  pivot_longer(-datetime_utc, names_to = "series", values_to = "mw") %>%
+  ggplot(aes(x = with_tz(datetime_utc, "America/Los_Angeles"), y = mw / 1000,
+             color = series)) +
+  geom_line(linewidth = 0.8) +
+  labs(x = NULL, y = "Net load (GW)", color = NULL) +
+  theme_minimal()
+```
+
+I highly encourage anyone with the code to mess around with this section and try different dates. I would've included all 52 weeks if it were reasonable, because it is an amazing graph that shows the errors intuitively.
+
+```{r ts-monthly, fig.cap = "2025 testing RMSE and average prediction error (bias) by month.", fig.height = 3.2}
+ts_pred %>%
+  group_by(month) %>%
+  summarise(RMSE = sqrt(mean((net_load - .pred)^2)),
+            Bias = mean(.pred - net_load)) %>%
+  pivot_longer(-month, names_to = "measure", values_to = "mw") %>%
+  ggplot(aes(x = month, y = mw, fill = measure)) +
+  geom_col(position = "dodge") +
+  labs(x = NULL, y = "MW", fill = NULL) +
+  theme_minimal()
+```
+
+On all of 2025, the final model had an RMSE of `r format(round(ts_test_rmse), big.mark = ",")` MW, an R-squared of `r round(ts_test_rsq, 3)`, and an MAE of `r format(round(ts_test_mae), big.mark = ",")` MW. This is very close to its time-ordered cross-validation estimate (`r format(round(ts_cv_rmse), big.mark = ",")` MW), so the time-ordered folds predicted real future performance well. The "same hour last week" scores `r format(round(ts_naive_rmse$.estimate), big.mark = ",")` MW on the 2025 hours, and the model scores `r format(round(ts_model_rmse_same_rows$.estimate), big.mark = ",")` MW, cutting the error by `r round(100 * (1 - ts_model_rmse_same_rows$.estimate / ts_naive_rmse$.estimate))`%.
+
+Its R-squared is `r round(ts_rsq_trad, 3)`: thus it explains about `r round(100 * ts_rsq_trad)`% of the hour-to-hour variation in a year it never saw.
+
+However, the error is noticeably larger than previously thought with the random split, `r format(round(ts_test_rmse), big.mark = ",")` MW versus `r format(round(test_rmse), big.mark = ",")` MW on the random testing set, about `r round(100 * (ts_test_rmse / test_rmse - 1))`% higher. Thus, the random split is optimistic, and the time-ordered split provides a more realistic estimate of how well the model would forecast next year.
+
+```{r ts-time-of-day}
+ts_pred %>%
+  mutate(time_of_day = case_when(hour %in% 1:6   ~ "Night (12-6 AM)",
+                                 hour %in% 7:10  ~ "Morning (6-10 AM)",
+                                 hour %in% 11:16 ~ "Midday (10 AM-4 PM)",
+                                 TRUE            ~ "Evening (4 PM-12 AM)"),
+         time_of_day = factor(time_of_day,
+                              levels = c("Night (12-6 AM)",
+                                         "Morning (6-10 AM)",
+                                         "Midday (10 AM-4 PM)",
+                                         "Evening (4 PM-12 AM)"))) %>%
+  group_by(time_of_day) %>%
+  summarise(model_bias = round(mean(.pred - net_load)),
+            forecast_minus_demand = round(mean(demand_forecast - demand,
+                                               na.rm = TRUE))) %>%
+  kable(caption = paste("2025 by time of day (MW): average model error",
+                        "(prediction minus actual) and CAISO forecast",
+                        "minus reported demand"),
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+```{r forecast-gap}
+forecast_gap <- net_load_model %>%
+  group_by(year) %>%
+  summarise(forecast_minus_demand = mean(demand_forecast - demand, na.rm = TRUE))
+gap_2024 <- forecast_gap$forecast_minus_demand[forecast_gap$year == 2024]
+gap_2025 <- forecast_gap$forecast_minus_demand[forecast_gap$year == 2025]
+
+forecast_gap %>%
+  filter(year >= 2019) %>%
+  mutate(year = as.character(year),
+         forecast_minus_demand = round(forecast_minus_demand)) %>%
+  kable(caption = "CAISO forecast minus EIA-reported demand, yearly average (MW)",
+        booktabs = TRUE, format.args = list(big.mark = ","))
+```
+
+The earlier monthly plot shows where the model struggled most. August, September and March have the largest errors. From July through December, the model underpredicts and has a negative bias, so actual net load was higher than anticipated. This underprediction is largest in August and November at around 600 MW.
+
+There are three likely reasons. First, CAISO's day-ahead forecast has fallen further behind EIA’s reported demand each year, as shown in the table above. The average gap was `r format(round(-gap_2024), big.mark = ",")` MW in 2024 and `r format(round(-gap_2025), big.mark = ",")` MW in 2025. Second, trees can’t extrapolate; a tree model splits on values it has seen, so it treats 2025 like its previous year, 2024. Lastly, the end of summer here drives demand heavily.
+
+# Conclusion
+
+This project aimed to accurately predict CAISO’s hourly net load using only the information available the day before: the calendar, CAISO’s own demand forecast, recent net load, and weather at seven airport stations. We fit and tuned five model types with cross-validation.
+
+With the random split and stratified 5-fold cross-validation in the first half, the tuned boosted model (2000 trees, depth 8, learning rate 0.1) reached a testing RMSE of `r format(round(test_rmse), big.mark = ",")` MW and an R-squared of `r round(test_rsq, 3)`. On the hours where both can be scored, that is a `r round(100 * (1 - model_rmse_same_rows$.estimate / naive_rmse$.estimate))`% smaller error than simply repeating last week’s value. Random forest came second, the linear models third and KNN last. KNN struggled with many similar predictors and found patterns difficult. The most important predictors were net load two days earlier, CAISO’s demand forecast, net load a week earlier, solar output two days earlier, and wind speed at Palmdale. When testing with time-ordered cross-validation, the RMSE values suggest that the flexible models were likely memorizing nearby hours' net load. Without that advantage they did substantially worse, but boosted trees still came out on top.
+
+The project's limitations are that the weather was observed, not forecast, which gave the models an advantage. Also, the project did not consider rooftop solar generation, which has been growing rapidly in California.
+
+In the future I would use weather forecasts instead of observations. Add more weather stations near solar and wind locations and add sun angle as a predictor. Try more types of models, ones that are flexible but can also extrapolate better, such as gradient boosting with linear leaves.
+
+However, even with these limitations, a tuned boosted tree model using only day-ahead information predicts California’s net load to within about 1,600 MW in a year it has never seen, which is very impressive.
+
+
+# References
+
+[1] U.S. Energy Information Administration. *Hourly Electric Grid Monitor* (Form EIA-930, Hourly and Daily Balancing Authority Operations Report), balancing authority file for California Independent System Operator (CISO). <https://www.eia.gov/electricity/gridmonitor/>. Accessed October 17, 2026.
+
+[2] U.S. Energy Information Administration. *About the EIA-930 data.* <https://www.eia.gov/electricity/930-content/about.html>.
+
+[3] NOAA National Centers for Environmental Information. *Global Historical Climatology Network-hourly (GHCNh), Version 1.* Station files for USW00093193, USW00023293, USW00023129, USW00003102, USW00023188, USW00023155, USW00023182, 2019-2025. <https://www.ncei.noaa.gov/access/search/data-search/global-historical-climatology-network-hourly>. Accessed October-November 2026.
+
+[4] Kuhn, M. and Wickham, H. (2020). *Tidymodels: a collection of packages for modeling and machine learning using tidyverse principles.* <https://www.tidymodels.org>.

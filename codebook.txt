@@ -1,0 +1,134 @@
+Here is the codebook for the net_load_data.csv
+
+RANDOM HIGHLIGHTS
+================================================================================
+
+First, one row is equivalent to one hour. There are 61,368 rows/hours, covering
+2019-01-01 00:00 UTC through 2025-12-31 23:00 UTC. There are also 30 columns,
+and the file is built by data_cleaning.R from the raw files.
+
+The units we use are MW, a.k.a. megawatts. Additionally, each electricity value
+is the average power over the hour, so it also equals the energy for that hour
+in megawatt-hours (MWh).
+Missing values are blank in the .csv file and NA in the R. 
+
+Sources
+  Grid data: U.S. Energy Information Administration (EIA), Form EIA-930,
+             Hourly Electric Grid Monitor, balancing authority CISO
+             (California Independent System Operator).
+  Weather:   NOAA National Centers for Environmental Information (NCEI),
+             Global Historical Climatology Network-hourly (GHCNh), Version 1.
+
+--------------------------------------------------------------------------------
+TIME AND CALENDAR VARIABLES
+--------------------------------------------------------------------------------
+datetime_utc:   Timestamp of the END of the hour, in Coordinated Universal
+                Time (UTC), format YYYY-MM-DDTHH:MM:SSZ. Identifier only; not a
+                predictor.
+                
+local_date:     Calendar date in Pacific time (America/Los_Angeles) that the
+                hour belongs to (from EIA's "Local date"). Identifier only.
+                
+hour:           Hour of the day in Pacific clock time, numbered by the END of
+                the hour: 1 = 12:00-1:00 AM, 2 = 1:00-2:00 AM, ...,
+                24 = 11:00 PM-12:00 AM. Integer 1-24; treated as a
+                categorical predictor (24 levels).
+                
+day_of_week:    Day of the week of local_date: Sun, Mon, Tue, Wed, Thu, Fri,
+                Sat. Categorical predictor (7 levels).
+                
+month:          Month of local_date: Jan, Feb, ..., Dec. Categorical
+                predictor (12 levels).
+                
+year:           Year of local_date (2018-2025). The 9 hours stamped
+                2018 are the last hours of Dec 31, 2018 Pacific time, which
+                fall on Jan 1, 2019 in UTC. Numeric predictor.
+                
+holiday:        1 = local_date is a U.S. federal holiday, 0 = not.
+                Holidays: New Year's Day, Martin Luther King Jr. Day,
+                Presidents' Day, Memorial Day, Juneteenth (2021 onward),
+                Independence Day, Labor Day, Columbus Day, Veterans Day,
+                Thanksgiving, Christmas (actual date, not the observed
+                weekday). Numeric 0/1 predictor.
+
+--------------------------------------------------------------------------------
+OUTCOME/RESPONSE VARIABLE
+--------------------------------------------------------------------------------
+net_load:       Net load (MW) = demand - solar - wind for the hour. The
+                electricity demand left over for controllable sources (gas,
+                hydro, imports, batteries, etc.) after wind and solar output.
+                Missing (NA) for 174 hours where demand, solar, or wind was
+                missing or flagged as a bad value; these rows are dropped
+                before modeling.
+
+------------------------------------------------------------
+COMPONENTS OF THE OUTCOME (NOT USED AS PREDICTORS)
+------------------------------------------------------------
+These three columns are kept for exploratory analysis only. Using them as
+predictors would leak the answer, because net_load is calculated by them. 
+
+demand:         CAISO electricity demand (MW) as reported to EIA ("Demand").
+                Set to NA when missing, when below 70% of CAISO's own
+                day-ahead forecast (28 hours), or when it is an isolated
+                one-hour spike more than 3,000 MW away from both neighboring
+                hours in the same direction (14 hours).
+                
+solar:          Net generation from solar (MW), EIA "NG: SUN". Slightly
+                negative at night (solar plants draw a little power).
+                One isolated dropout (> 3,000 MW) set to NA.
+                
+wind:           Net generation from wind (MW), EIA "NG: WND". One isolated
+                spike (> 1,500 MW) set to NA.
+
+--------------------------------------------------------------------------------
+GRID PREDICTORS (all known at least one day in advance)
+--------------------------------------------------------------------------------
+demand_forecast:CAISO's own day-ahead forecast of demand for this hour (MW),
+                EIA "Demand forecast".
+                
+net_load_lag48: net_load exactly 48 hours earlier (same hour, two days
+                before) (MW).
+                
+net_load_lag168:net_load exactly 168 hours earlier (same hour, one week
+                before) (MW).
+                
+solar_lag48:    solar exactly 48 hours earlier (MW).
+
+wind_lag48:     wind exactly 48 hours earlier (MW).
+
+--------------------------------------------------------------------------------
+WEATHER PREDICTORS (observed at the airport station for that hour)
+--------------------------------------------------------------------------------
+Each value is the valid station observation closest to the end of the hour
+(within 30 minutes). Physically impossible values and isolated one-hour
+temperature or dew point spikes (> 15 F from both neighbors) are set to NA.
+
+Station names, NOAA station IDs:
+  fresno      = Fresno Yosemite Intl Airport        USW00093193
+  san_jose    = San Jose Intl Airport               USW00023293
+  long_beach  = Long Beach Airport (Daugherty Fld)  USW00023129
+  ontario     = Ontario Intl Airport                USW00003102
+  san_diego   = San Diego Intl Airport (Lindbergh)  USW00023188
+  bakersfield = Bakersfield Airport (Meadows Fld)   USW00023155
+  palmdale    = Palmdale Airport                    USW00023182
+
+temp_fresno, temp_san_jose, temp_long_beach, temp_ontario, temp_san_diego
+                Air temperature (degrees Fahrenheit).
+dew_fresno, dew_san_jose, dew_long_beach, dew_ontario, dew_san_diego
+                Dew point temperature (degrees Fahrenheit); a measure of
+                humidity.
+cloud_bakersfield, cloud_palmdale
+                Total sky cover in oktas (eighths of the sky covered by
+                cloud), 0-8:
+                  0 = clear (CLR)
+                  2 = few clouds (FEW)
+                  4 = scattered (SCT)
+                  6-7 = broken (BKN)
+                  8 = overcast (OVC) or sky obscured
+                Odd values (1, 3, 5) occur rarely in the source data.
+wind_speed_bakersfield, wind_speed_palmdale
+                Wind speed at about 10 m above ground (miles per hour).
+                
+                
+Thank you for sticking with all of that. Now good luck looking at all of
+this data.
